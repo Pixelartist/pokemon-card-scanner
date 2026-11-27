@@ -2826,13 +2826,17 @@ async def quickdraw_build(current_user: UserResponse = Depends(get_current_user)
 
 @app.post("/api/quickdraw/match")
 async def quickdraw_match(image: UploadFile = File(...), top_k: int = Query(5),
-                          limit: float = Query(0.20)):
+                          limit: float = Query(0.20),
+                          prefer: Optional[str] = Query(None, max_length=64)):
     """Direct Quickdraw-style fingerprint match — pure CPU, no model, ~10-50ms.
 
     `limit` is the cutoff the client's presence gate applies. A crop it refuses
     (no candidate, or a top distance beyond `limit`) is saved under
     data/scans/refused/ and returned as `refused_crop`, so the next failure
     leaves both the distance and the image behind.
+
+    `prefer` is the card the client's hash already put first. It breaks a tie
+    this fingerprint prints as a tie, and nothing else.
     """
     from services.quickdraw_matcher import get_quickdraw_matcher
 
@@ -2846,7 +2850,8 @@ async def quickdraw_match(image: UploadFile = File(...), top_k: int = Query(5),
     if not await asyncio.to_thread(matcher.load_index):
         raise HTTPException(status_code=503, detail="Quickdraw index not built — POST /api/quickdraw/build")
 
-    result = await asyncio.to_thread(matcher.recognize, image_bytes, top_k)
+    result = await asyncio.to_thread(matcher.recognize, image_bytes, top_k,
+                                     prefer=(prefer or "").strip() or None)
     top = (result.get("candidates") or [{}])[0]
     distance = top.get("distance")
     payload = dict(result)

@@ -749,14 +749,15 @@ window.__cardScanner = {
   // had been measured, and it could only let unmeasured crops through.
   // Returns a verdict ({ok, distance, id, name, crop, cropDataUrl}) rather than
   // a bare boolean so a refusal can be explained on screen instead of vanishing.
-  async confirmWithServer(canvas) {
+  // `prefer` is the card this frame's hash put first; see the fetch below.
+  async confirmWithServer(canvas, prefer) {
     const started = performance.now();
-    const verdict = await this._serverGate(canvas);
+    const verdict = await this._serverGate(canvas, prefer);
     verdict.ms = performance.now() - started;   // the burst sums it as gate_ms
     return verdict;
   },
 
-  async _serverGate(canvas) {
+  async _serverGate(canvas, prefer) {
     // Never upload a blank crop: the server can only answer with a far distance,
     // and that refusal says nothing about whether a card was there.
     if (isBlankFrame(canvas)) return { ok: false, reason: 'blank-crop' };
@@ -766,8 +767,13 @@ window.__cardScanner = {
       body.append('image', blob, 'crop.jpg');
       // `limit` tells the server which cutoff this gate applies, so it stores
       // and returns exactly the crops the browser will refuse.
+      // `prefer` is this frame's top hash hit. Two cards can print the same
+      // fingerprint distance, and taking the first of those named a different
+      // printing than the hash had picked (0.015165 vs 0.015276, both 0.015).
+      const query = `top_k=1&limit=${MAX_SERVER_DISTANCE}` +
+                    (prefer ? `&prefer=${encodeURIComponent(prefer)}` : '');
       const response = await fetch(
-        `/api/quickdraw/match?top_k=1&limit=${MAX_SERVER_DISTANCE}`,
+        `/api/quickdraw/match?${query}`,
         { method: 'POST', body });
       if (!response.ok) return { ok: true, reason: 'server-unavailable' };
       const data = await response.json();
@@ -925,7 +931,7 @@ window.__cardScanner = {
         metrics.gate_used = strong ? 0 : 1;
         const verdict = strong
           ? { ok: true }
-          : await this.confirmWithServer(best.cropCanvas);
+          : await this.confirmWithServer(best.cropCanvas, best.topId);
         metrics.gate_ms += verdict.ms || 0;
         if (verdict.ok) {
           this._lastReject = null;
@@ -948,7 +954,7 @@ window.__cardScanner = {
       metrics.top_sim = single.topSimilarity ?? null;
       metrics.lead = single.lead ?? null;
       metrics.gate_used = 1;
-      const verdict = await this.confirmWithServer(single.cropCanvas);
+      const verdict = await this.confirmWithServer(single.cropCanvas, single.topId);
       metrics.gate_ms += verdict.ms || 0;
       if (verdict.ok) {
         this._lastReject = null;
@@ -1082,7 +1088,7 @@ window.__cardScanner = {
       const verdict = strong
         ? { ok: true }
         : (uniq.length
-            ? await this.confirmWithServer(crop)
+            ? await this.confirmWithServer(crop, uniq[0]?.id)
             : { ok: false, reason: 'no-hash' });
       if (!verdict.ok) {
         this._lastReject = verdict;   // shown by the no-card UI
@@ -1107,6 +1113,9 @@ window.__cardScanner = {
     // and its lead over the nearest different card. Recorded with the capture
     // so the threshold's real-world rate can be read back without another run.
     const topSimilarity = uniq.length ? +uniq[0].similarity.toFixed(1) : null;
+    // The card the hash itself put first, whatever the margin did with it: it is
+    // the vote the gate gets when its own distances cannot separate two cards.
+    const topId = uniq.length ? uniq[0].id : null;
     const lead = uniq.length > 1
       ? +(uniq[0].similarity - uniq[1].similarity).toFixed(1) : null;
     // A single still (an uploaded image) is its own answer, so encode it here.
@@ -1128,6 +1137,7 @@ window.__cardScanner = {
       detection: det,
       bestSimilarity,
       topSimilarity,
+      topId,
       lead,
       cropDataUrl,
       cropThumb,

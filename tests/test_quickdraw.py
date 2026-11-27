@@ -86,6 +86,25 @@ class QuickdrawMatcherTest(unittest.TestCase):
         for candidate in result["candidates"]:
             self.assertFalse(candidate["ptcg_id"].startswith("de_"), candidate["ptcg_id"])
 
+    def test_the_hash_breaks_the_tie_the_gate_cannot(self):
+        """A coin flip at 0.015 follows the hash instead of the row order."""
+        crop = ROOT / "data" / "scans" / "crops" / "crop_20261120_093216581883.jpg"
+        if not crop.exists():
+            self.skipTest("no labelled crop")
+        image = crop.read_bytes()
+        plain = self.matcher.recognize(image, top_k=1)["candidates"][0]
+        hinted = self.matcher.recognize(image, top_k=1, prefer="sm1-132")["candidates"][0]
+        self.assertEqual(hinted["ptcg_id"], "de_sm1-132")
+        self.assertNotEqual(plain["ptcg_id"], hinted["ptcg_id"])
+
+    def test_a_gap_the_gate_did_print_keeps_its_answer(self):
+        crop = ROOT / "data" / "scans" / "crops" / "crop_20261124_123428970436.jpg"
+        if not crop.exists():
+            self.skipTest("no labelled crop")
+        hinted = self.matcher.recognize(crop.read_bytes(), top_k=1,
+                                        prefer="me02.5-024")["candidates"][0]
+        self.assertEqual(hinted["ptcg_id"], "de_sv10-036")
+
     def test_api_endpoints(self):
         try:
             import requests
@@ -108,6 +127,37 @@ class QuickdrawMatcherTest(unittest.TestCase):
                              data={"lang": "de"}, timeout=120)
         self.assertEqual(scan.status_code, 200, scan.text)
         self.assertEqual(scan.json()["decision"], "match")
+
+
+class GateTieBreakTest(unittest.TestCase):
+    """The tie-break, on the two real ties the gate has been measured on."""
+
+    def test_the_hash_breaks_a_distance_the_gate_printed_as_a_tie(self):
+        from services.quickdraw_matcher import _tied_pick
+
+        # crop_20261120_093216581883: both 0.015, and the first row is a
+        # different card. The hash's top hit was sm1-132, whose DE printing is
+        # the second row, so that is the card the gate should answer with.
+        ids = ["de_sm3.5-67", "de_sm1-132", "sm1-132"]
+        distances = [0.015165, 0.015276, 0.015538]
+        self.assertEqual(_tied_pick(distances, ids, "sm1-132"), 1)
+
+    def test_a_gap_the_gate_printed_is_left_alone(self):
+        from services.quickdraw_matcher import _tied_pick
+
+        # crop_20261124_123428970436: 0.083 against 0.084 is a choice, and the
+        # right one (de_sv10-036) — even though the hash put me02.5-024 first.
+        ids = ["de_sv10-036", "de_me02.5-024"]
+        distances = [0.083311, 0.083634]
+        self.assertEqual(_tied_pick(distances, ids, "me02.5-024"), 0)
+
+    def test_without_a_usable_preference_the_head_stays(self):
+        from services.quickdraw_matcher import _tied_pick
+
+        ids = ["de_sm3.5-67", "de_sm1-132"]
+        distances = [0.015165, 0.015276]
+        self.assertEqual(_tied_pick(distances, ids, None), 0)
+        self.assertEqual(_tied_pick(distances, ids, "sv10-036"), 0)
 
 
 def main():

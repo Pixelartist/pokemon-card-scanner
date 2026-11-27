@@ -270,6 +270,42 @@ def _fingerprint(rgba: np.ndarray, region: Optional[dict] = None):
     return _hypothesis(tables, w, h, region or ART_CROPS["standard"])
 
 
+# Rows the tie-break may read beyond the requested top_k. A tie is decided
+# inside the head's printed distance, which the top two rows almost always
+# cover; the window keeps a third row from being sliced off before it counts.
+TIE_WINDOW = 6
+
+
+def _base_card_id(card_id: Any) -> str:
+    """The card a printing belongs to: EN and DE ids differ only by `de_`."""
+    card_id = str(card_id or "")
+    return card_id[3:] if card_id.startswith("de_") else card_id
+
+
+def _tied_pick(distances, card_ids, prefer: Optional[str]) -> int:
+    """Row the hash named, when the gate printed the same distance for it.
+
+    Distances are reported to three decimals. Two rows printing the same one are
+    a coin flip the gate has not called, and taking the first of them named a
+    different printing than the hash had picked: de_sm3.5-67 at 0.015165 ahead
+    of de_sm1-132 at 0.015276, both printed 0.015, on a capture whose hash top
+    was sm1-132. Only rows inside the head's printed distance are candidates,
+    so a gap the gate did express keeps its answer — de_sv10-036 at 0.083311
+    and de_me02.5-024 at 0.083634 print 0.083 and 0.084, and that capture stays
+    with the gate.
+    """
+    if not prefer:
+        return 0
+    head = round(float(distances[0]), 3)
+    base = _base_card_id(prefer)
+    for i, distance in enumerate(distances):
+        if round(float(distance), 3) != head:
+            break
+        if _base_card_id(card_ids[i]) == base:
+            return i
+    return 0
+
+
 class QuickdrawMatcher:
     """Local fingerprint matcher: int8 integral-image features + vectorised search."""
 
@@ -433,11 +469,16 @@ class QuickdrawMatcher:
     # distinct-card nearest neighbours median 0.28 (min 0 = cross-set dup art)
     MATCH_DIST, WEAK_DIST = 0.16, 0.30
 
-    def recognize(self, image_bytes: bytes, top_k: int = 5, lang: Optional[str] = None) -> Dict[str, Any]:
+    def recognize(self, image_bytes: bytes, top_k: int = 5, lang: Optional[str] = None,
+                  prefer: Optional[str] = None) -> Dict[str, Any]:
         """Recognize a card. If lang is set (e.g. 'en' or 'de'), filter candidates
         to that language prefix only — English and German cards share the same
         artwork and their fingerprints are nearly identical, so without this
-        filter an English card image falsely matches the German variant."""
+        filter an English card image falsely matches the German variant.
+
+        `prefer` is a card id another matcher already named (the browser's hash
+        top). It decides only a tie this fingerprint itself printed as a tie.
+        """
         if not self.count and not self.load_index():
             return {"decision": "no_match", "candidates": [], "source": "quickdraw_matcher"}
         t0 = time.time()
@@ -463,7 +504,15 @@ class QuickdrawMatcher:
         cand = np.argpartition(c_dist, k - 1)[:k]
         cand = valid_indices[cand]
         f_dist = _weighted_sq_rows(np.stack([f for _, f in hyps]), self.fine[cand], FINE_DIM)
-        order = np.argsort(f_dist)[:top_k]
+        # Rank one window past what was asked for: a tie can only be seen while
+        # the row it would promote is still in the list.
+        window = np.argsort(f_dist)[:max(top_k, TIE_WINDOW)]
+        window_ids = [self.cards[int(self.card_idx[cand[o]])].get("ptcg_id", "")
+                      for o in window]
+        pick = _tied_pick([float(f_dist[o]) for o in window], window_ids, prefer)
+        if pick:
+            window = np.concatenate((window[pick:pick + 1], np.delete(window, pick)))
+        order = window[:top_k]
         best = float(f_dist[order[0]])
         decision = ("match" if best < self.MATCH_DIST else
                     "possible_match" if best < self.WEAK_DIST else "no_match")
