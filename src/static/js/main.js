@@ -736,10 +736,19 @@ window.__cardScanner = {
   // Detect a card in the source element (canvas/img). Returns the OBB
   // detection with the highest confidence, or null.
   async detect(source) {
-    if (!this.ready) return null;
+    const detections = await this.detectAll(source);
+    return detections[0] || null;
+  },
+
+  // Every quad the corner model proposed, best-scored first (card-quickdraw
+  // returns up to three). The live view needs them all: the top-scored quad is
+  // not always the card — a face closer to the lens outranks the card behind
+  // it — and looking only at [0] is what left the viewfinder stuck on a face.
+  async detectAll(source) {
+    if (!this.ready) return [];
     const detections = await this.detector.detect(source);
-    if (!detections || !detections.length) return null;
-    return detections[0];
+    if (!detections) return [];
+    return Array.isArray(detections) ? detections : [detections];
   },
 
   // Ask the server's fingerprint matcher whether the crop is a card at all.
@@ -1022,9 +1031,24 @@ window.__cardScanner = {
   async analyseFrame(source, { server = true, quad = null } = {}) {
     if (!this.ready) return null;
     const tStart = performance.now();
-    // A burst's later frames pass the quad found by its first frame: the crop is
-    // taken from that region without spending another detector pass.
-    let det = quad ? { points: quad, confidence: 100 } : await this.detect(source);
+    // A burst's later frames reuse the quad its first frame settled on, so only
+    // the first has to choose one — and it picks the proposal the hash calls a
+    // card rather than the top-scored one.
+    let det;
+    if (quad) det = { points: quad, confidence: 100 };
+    else {
+        const proposals = await this.detectAll(source);
+        // Confirmed first, then a card found only by its border, then the
+        // best-scored quad with the server gate left to decide. Without the
+        // middle step a capture of a card the model misses would crop a face.
+        det = await pickCardProposal(source, proposals, false);
+        // The native pass missed the card the model sees at 1.5x (a card held
+        // beside a face): ask again there before spending a border search and a
+        // second model pass on corners it will not find.
+        if (!det) det = await pickCardProposal(source, await zoomedProposals(source), false);
+        if (!det) det = await refinedEdgeCandidate(source, true);
+        if (!det) det = await pickCardProposal(source, proposals, true);
+    }
     const tDetect = performance.now();
     // 45, not 30: the corner model's own presence threshold is the sigmoid of
     // DET_LOGIT (~0.27), so 30% let almost any quad through.
@@ -3288,6 +3312,156 @@ const REFINE_ZOOM = 1.45;   // Quickdraw: re-detect at 1.45x on a full-frame pro
 let _trackQuad = null, _trackTs = 0, _trackTick = 0;
 const _trackCanvas = document.createElement('canvas');
 
+// The corner model answers "where is something card-shaped", not "is this a
+// card": a face fires it at ~0.6 confidence and gets a plausible quad, which
+// is how a face ended up with a green box, a "Card detected" line and an
+// auto-scan burst. Hashing the quad is what tells them apart — faces measured
+// 76.2-81.0 similarity, real captures 81.9-96.2 — and the probe costs a few ms
+// on a tick that already spends 100-400 ms detecting.
+//
+// This is a presence floor for the live view only. Identity is still decided by
+// analyseFrame() and the server gate, and the manual shutter never comes
+// through here, so a card too dim for this floor can still be scanned by hand.
+const MIN_CARD_PRESENCE_SIM = 81;
+
+// Ask the hash index whether the boxed quad is a card at all. Answers null when
+// it cannot judge — no hashed index, or a crop it could not read — so a broken
+// index can never freeze the live view.
+async function cardPresence(source, det) {
+    const scanner = window.__cardScanner;
+    if (!scanner || !scanner.ready || !scanner.matcher) return null;
+    try {
+        const { cropCardStraight } = await import('/static/js/card-quickdraw.js');
+        const crop = cropCardStraight(source, det);
+        if (!crop || crop.width < 32 || crop.height < 32) return null;
+        // Threshold 0 keeps the nearest row whatever it scores, so an empty
+        // answer means the index has no rows rather than a poor card.
+        const hits = await scanner.matcher.match(crop, 0, 1);
+        if (!hits || !hits.length) return null;
+        const best = Number(hits[0].similarity);
+        if (!isFinite(best)) return null;
+        return { ok: best >= MIN_CARD_PRESENCE_SIM, best };
+    } catch (e) {
+        return null;   // a probe must never break the live loop
+    }
+}
+
+// The corner model reads a card held beside a face poorly at the resolution the
+// live loop uses: on a real frame it proposed the head at 88% and never the
+// card, while that same frame upscaled 1.5x proposed the card at 94% with a 0.71
+// quad. One retry at that zoom — only when the native pass found no card — is
+// what puts the viewfinder on the card instead of the face.
+const ZOOM_RETRY = 1.5;
+let _zoomCanvas = null;
+
+async function zoomedProposals(source, zoom = ZOOM_RETRY) {
+    const scanner = window.__cardScanner;
+    if (!scanner || !scanner.ready) return [];
+    const w = source.videoWidth || source.naturalWidth || source.width || 0;
+    const h = source.videoHeight || source.naturalHeight || source.height || 0;
+    if (!w || !h) return [];
+    try {
+        if (!_zoomCanvas) _zoomCanvas = document.createElement('canvas');
+        _zoomCanvas.width = Math.round(w * zoom);
+        _zoomCanvas.height = Math.round(h * zoom);
+        const ctx = _zoomCanvas.getContext('2d');
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(source, 0, 0, _zoomCanvas.width, _zoomCanvas.height);
+        const dets = await scanner.detectAll(_zoomCanvas);
+        return dets.map(d => ({ ...d, points: d.points.map(p => [p[0] / zoom, p[1] / zoom]) }));
+    } catch (e) {
+        return [];   // a retry must never break the live loop
+    }
+}
+
+// A printing the hash index does not hold measures ~74 against its nearest
+// neighbour, the same band as a face, so the hash cannot tell them apart and the
+// viewfinder said "not a card" about a card it was looking straight at. Shape
+// can: a card quad is 0.72 portrait or 1.39 landscape, with room for a tilted
+// card, and a head's quad is neither. This decides only what the viewfinder
+// shows — identity still needs the gate, and only a hash-confirmed quad arms
+// auto-capture.
+function cardShaped(det) {
+    if (!det || !det.points || det.points.length < 4) return false;
+    if ((det.confidence || 0) < 70) return false;
+    if (det.points.some(p => !isFinite(p[0]) || !isFinite(p[1]))) return false;
+    const xs = det.points.map(p => p[0]), ys = det.points.map(p => p[1]);
+    const w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys);
+    if (w < 60 || h < 60) return false;   // too small to read even if it is a card
+    const aspect = w / h;
+    return (aspect > 0.58 && aspect < 0.88) || (aspect > 1.12 && aspect < 1.75);
+}
+
+// The card among the detector's proposals: the first quad the hash calls a
+// card, best-scored first. quickdraw.cards runs recognition over every
+// proposal and keeps the best one; here the presence hash is enough to tell
+// the card from the face that outranked it, at one hash per quad.
+async function pickCardProposal(source, dets, allowUnconfirmed = false) {
+    let first = null;
+    for (const cand of dets) {
+        // NaN fails every comparison, so a NaN confidence or coordinate has to
+        // be rejected explicitly or it slips through and poisons the polygon.
+        if (!cand || !cand.points || cand.points.length < 4) continue;
+        if ((cand.confidence || 0) < MIN_CARD_CONF) continue;
+        if (cand.points.some(p => !isFinite(p[0]) || !isFinite(p[1]))) continue;
+        if (!first) first = cand;
+        const presence = await cardPresence(source, cand);
+        if (!presence) return cand;   // cannot judge: take it, as before
+        if (presence.ok) return cand;
+    }
+    // Whether something is a card is the gate's call, not the hash's: a holo
+    // card with glare can hash below the floor and still sit at 0.08 on the
+    // server fingerprint. A capture therefore falls back to the best-scored
+    // quad and lets the gate answer, exactly as it did before this check
+    // existed. Only the live view insists the hash agree — there the cost of
+    // being wrong is a burst fired at a face.
+    return allowUnconfirmed ? first : null;
+}
+
+// A card the corner model will not propose on its own.
+//
+// Measured on a live frame with a card pasted into it: the model's proposals
+// were the card at 97% plus two pieces of background, and on the real capture
+// that motivated this they were both the face. Border evidence finds the card
+// as a region even then, but its rectangle is loose — the same card hashed 78
+// from it. Re-running the model inside that region at 1.45x puts its corners
+// where they belong: the refined quad hashed 95. So the two detectors are used
+// for what each is good at, and the hash still decides.
+//
+// One region refinement costs a model pass, so the live view tries it at most
+// once a second: a card does not appear and disappear faster than that, and a
+// face held in front of the camera must not pay for a search every 700 ms tick.
+// A capture passes force: it is a single event and always worth the pass.
+let _edgeFallbackAt = 0;
+const EDGE_FALLBACK_MS = 1000;
+
+async function refinedEdgeCandidate(source, force = false) {
+    if (!force && Date.now() - _edgeFallbackAt < EDGE_FALLBACK_MS) return null;
+    const scanner = window.__cardScanner;
+    if (!scanner || !scanner.ready) return null;
+    const w = source.videoWidth || source.naturalWidth || source.width || 0;
+    const h = source.videoHeight || source.naturalHeight || source.height || 0;
+    if (!w || !h) return null;
+    try {
+        const { detectCardQuads } = await import('/static/js/card-edges.js');
+        const regions = detectCardQuads(source);
+        for (const region of regions.slice(0, 2)) {
+            const refined = await _refineQuad(source, region.points, w, h);
+            if (!refined || !refined.points || (refined.confidence || 0) < MIN_CARD_CONF) continue;
+            const presence = await cardPresence(source, refined);
+            if (presence && !presence.ok) continue;
+            return refined;
+        }
+    } catch (e) {
+        /* a fallback must never break the scan */
+    } finally {
+        // Measured from when the work finished, not when it began: a slow
+        // attempt must not hand the next tick a free pass.
+        _edgeFallbackAt = Date.now();
+    }
+    return null;
+}
+
 function _updateTrack(det) {
     if (det && det.points && det.points.length >= 4 && (det.confidence || 0) > 50
         && det.points.every(p => isFinite(p[0]) && isFinite(p[1]))) {
@@ -3330,35 +3504,40 @@ async function detectTracked(video) {
         const x1 = Math.min(vw, Math.round(cx + hw)), y1 = Math.min(vh, Math.round(cy + hh));
         _trackCanvas.width = x1 - x0; _trackCanvas.height = y1 - y0;
         _trackCanvas.getContext('2d').drawImage(video, x0, y0, x1 - x0, y1 - y0, 0, 0, x1 - x0, y1 - y0);
-        let det = null;
-        try { det = await window.__cardScanner.detect(_trackCanvas); } catch (e) { det = null; }
-        if (det && det.points) det.points = det.points.map(p => [p[0] + x0, p[1] + y0]);
-        _updateTrack(det);
-        if (det) return det;
-        return null; // track lost; next tick full-frames
+        let dets = [];
+        try { dets = await window.__cardScanner.detectAll(_trackCanvas); } catch (e) { dets = []; }
+        // Proposals come back in crop coordinates and the caller works in frame
+        // coordinates, so every one of them is shifted, not just the first.
+        dets = dets.map(d => ({ ...d, points: d.points.map(p => [p[0] + x0, p[1] + y0]) }));
+        _updateTrack(dets[0] || null);
+        return dets;   // empty means the track was lost; the next tick full-frames
     }
-    const det = await window.__cardScanner.detect(video);
-    _updateTrack(det);
+    let dets = await window.__cardScanner.detectAll(video);
+    // A proposal most of the frame tall is a person, a table edge or other
+    // large clutter: a card held under the camera is well under that.
+    dets = dets.filter(d => {
+        const ys = d.points.map(p => p[1]);
+        return (Math.max(...ys) - Math.min(...ys)) < vh * 0.7;
+    });
+    _updateTrack(dets[0] || null);
+    if (!dets.length) return [];
     // Full-frame probe: refine at 1.45x when the card is small in frame
     // (Quickdraw pattern — a big card needs no second pass, a small/tilted
     // one reads far better on a tight crop). Keep the sharper read only if
     // it didn't lose confidence.
-    if (det && det.points && (det.confidence || 0) > 50) {
-            const ys0 = det.points.map(p => p[1]);
-            const cardH = Math.max(...ys0) - Math.min(...ys0);
-            if (cardH < vh * 0.6) {
-                const refined = await _refineQuad(video, det.points, vw, vh);
-                if (refined && refined.points && (refined.confidence || 0) >= (det.confidence || 0)) {
-                    _updateTrack(refined);
-                    return refined;
-                }
-            } else if (cardH >= vh * 0.7) {
-                // Likely a person / table edge / large clutter, not a card — reject.
-                _updateTrack(null);
-                return null;
+    const first = dets[0];
+    if ((first.confidence || 0) > 50) {
+        const ys0 = first.points.map(p => p[1]);
+        const cardH = Math.max(...ys0) - Math.min(...ys0);
+        if (cardH < vh * 0.6) {
+            const refined = await _refineQuad(video, first.points, vw, vh);
+            if (refined && refined.points && (refined.confidence || 0) >= (first.confidence || 0)) {
+                dets[0] = refined;
+                _updateTrack(refined);
             }
         }
-        return det;
+    }
+    return dets;
 }
 
 async function detectCardInFrame() {
@@ -3371,31 +3550,76 @@ async function detectCardInFrame() {
     // Browser-side YOLO11 OBB — detection polygon is now drawn via SVG
     // (#detection-overlay) with glide easing, so no canvas drawing needed here.
 
-    let det = null;
+    let dets = [];
     try {
-        det = await detectTracked(video);
+        dets = await detectTracked(video);
     } catch (err) {
         console.error('Detection error:', err);
+        return null;
+    }
+
+    // quickdraw.cards recognises every proposal and keeps the best; taking the
+    // top-scored quad alone is what left this stuck on a face with the card
+    // behind it. Ask the hash about each proposal in turn and keep the first
+    // one it calls a card.
+    let det = await pickCardProposal(video, dets);
+    if (!det) {
+        // The native pass missed a card the model sees at 1.5x. Retry there
+        // before falling back to border evidence: the zoomed pass is the one
+        // that proposes a card held beside a face at all.
+        const zoomed = await zoomedProposals(video);
+        det = await pickCardProposal(video, zoomed);
+        if (!det) dets = dets.concat(zoomed);
+    }
+    if (!det) {
+        // The model proposed only non-cards — usually a face. Ask the border
+        // detector where a card could be and let the model place the corners;
+        // without this the viewfinder stays on the face and the card in the
+        // same frame is never seen.
+        det = await refinedEdgeCandidate(video);
+    }
+
+    if (!det && dets.length) {
+        // Proposals the hash would not name. A card-shaped quad is still worth
+        // showing — an unindexed printing measures the same as a face, so the
+        // hash cannot rule it out, and hiding it made the viewfinder look frozen
+        // on a card it could see. Nothing is armed: lastCardSeenAt stays put, so
+        // auto-scan still needs a hash-confirmed quad before it fires.
+        const shaped = dets.find(cardShaped);
+        if (shaped) {
+            _updateTrack(null);
+            if (scoreElement) scoreElement.textContent = `Detection Score: ${Math.round(shaped.confidence || 0)}%`;
+            if (statusElement) {
+                statusElement.textContent = 'Card in view — not named yet';
+                statusElement.className = 'detection-status detecting';
+            }
+            const cf = document.getElementById('card-frame');
+            if (cf) cf.style.display = 'none';
+            updateOverlayDetection(shaped, false);
+            return null;
+        }
+        // Proposals, and every one the hash could read was not a card: the
+        // face-in-front-of-the-camera case. Saying so is why the viewfinder
+        // no longer pretends it is holding a card, and leaving
+        // lastCardSeenAt alone is what keeps auto-scan from firing at it.
+        _updateTrack(null);
+        if (scoreElement) scoreElement.textContent = '';
+        if (statusElement) {
+            statusElement.textContent = 'Not a card — hold a card up to the camera';
+            statusElement.className = 'detection-status detecting';
+        }
+        const cf = document.getElementById('card-frame');
+        if (cf) cf.style.display = '';
+        updateOverlayDetection(null, false);
         return null;
     }
 
     if (det && det.points && isFinite(det.confidence)) {
         const confidence = (det.confidence || 0) / 100; // detector reports 0-100
         const pts = det.points;
-        // NaN fails every comparison (NaN <= 0.5 is false), so a NaN
-        // confidence or coordinate must be rejected explicitly or it slips
-        // through the gate below and poisons the polygon + tracker.
-        if (confidence <= 0.5 || pts.length < 4 || pts.some(p => !isFinite(p[0]) || !isFinite(p[1]))) {
-            if (scoreElement) scoreElement.textContent = '';
-            if (statusElement) {
-                statusElement.textContent = 'Point camera at a card';
-                statusElement.className = 'detection-status detecting';
-            }
-            const cf = document.getElementById('card-frame');
-            if (cf) cf.style.display = '';
-            updateOverlayDetection(null, false);
-            return null;
-        }
+        // The hash picked this quad out of the proposals, so the tracker
+        // follows the card rather than whatever the model scored highest.
+        _updateTrack(det);
 
         // Record last YOLO detection time and clear any stale "no card" state
         lastCardSeenAt = Date.now();
