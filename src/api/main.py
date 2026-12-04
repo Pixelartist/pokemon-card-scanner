@@ -6,6 +6,7 @@ import time
 import asyncio
 import json
 import threading
+import tempfile
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request, Depends, Query
@@ -122,31 +123,93 @@ CROP_DIR.mkdir(parents=True, exist_ok=True)
 REFUSED_DIR = SCAN_DIR / "refused"
 REFUSED_DIR.mkdir(parents=True, exist_ok=True)
 REFUSED_KEEP = 50
+# Where a refused crop goes when the served directory cannot be written but its
+# parent can: still under data/, so /data/<path> serves the thumbnail.
+REFUSED_FALLBACK_DIR = SCAN_DIR / "refused_fallback"
+
+
+def _dir_accepts_writes(directory: Path) -> bool:
+    """True when `directory` can be created and takes a file from this process."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / f".probe_{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _repair_refused_dir(directory: Path) -> bool:
+    """Recreate a refused-crop directory this process cannot write to.
+
+    A bind mount can hand the directory to another owner (the NAS shares this
+    volume over SMB) and then every refusal is lost to EACCES. It sits in a
+    parent we do own, so renaming it aside and making a fresh one restores
+    ownership; readable crops are carried over so nothing is dropped.
+    """
+    stale = directory.with_name(
+        f"{directory.name}.stale-{time.strftime('%Y%m%d_%H%M%S')}")
+    try:
+        directory.rename(stale)
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        logger.warning("Refused crop dir repair failed: %s", e)
+        return False
+    kept = 0
+    for old in sorted(stale.glob("refused_*.jpg")):
+        try:
+            os.replace(old, directory / old.name)
+            kept += 1
+        except OSError:
+            pass
+    try:
+        stale.rmdir()
+    except OSError:
+        pass
+    logger.warning("Refused crop dir %s was not writable; recreated it, kept %d crops",
+                   directory.name, kept)
+    return True
 
 
 def save_refused_crop(image_bytes: bytes) -> Optional[str]:
     """Store a refused crop; return its data-relative path, or None on failure.
 
-    Never raises: a diagnostic save must not change the match response.
+    Never raises: a diagnostic save must not change the match response. A
+    directory that rejects writes is recreated, and if that fails the crop goes
+    to the first location that accepts it, so a refusal keeps its image instead
+    of reporting crop=None.
     """
-    try:
-        stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
-        (REFUSED_DIR / f"refused_{stamp}.jpg").write_bytes(image_bytes)
-        prune_refused_crops()
-        return f"scans/refused/refused_{stamp}.jpg"
-    except Exception as e:
-        logger.warning("Refused crop save failed: %s", e)
-        return None
+    stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
+    name = f"refused_{stamp}.jpg"
+    for directory in (REFUSED_DIR, REFUSED_FALLBACK_DIR,
+                      Path(tempfile.gettempdir()) / "refused_crops"):
+        if not _dir_accepts_writes(directory):
+            if directory != REFUSED_DIR or not _repair_refused_dir(directory):
+                logger.warning("Refused crop dir %s rejects writes; trying the next",
+                               directory)
+                continue
+        try:
+            (directory / name).write_bytes(image_bytes)
+        except OSError as e:
+            logger.warning("Refused crop save failed in %s: %s", directory, e)
+            continue
+        prune_refused_crops(directory)
+        try:
+            return (directory / name).relative_to(DATA_ROOT).as_posix()
+        except ValueError:
+            return str(directory / name)
+    return None
 
 
-def prune_refused_crops() -> None:
-    """Keep only the newest REFUSED_KEEP refused crops.
+def prune_refused_crops(directory: Path = REFUSED_DIR) -> None:
+    """Keep only the newest REFUSED_KEEP refused crops in `directory`.
 
     Names carry a fixed-width timestamp, so name order is age order. Never
     raises: pruning must not change the match response.
     """
     try:
-        for old in sorted(REFUSED_DIR.glob("refused_*.jpg"), reverse=True)[REFUSED_KEEP:]:
+        for old in sorted(directory.glob("refused_*.jpg"), reverse=True)[REFUSED_KEEP:]:
             old.unlink(missing_ok=True)
     except Exception as e:
         logger.warning("Refused crop prune failed: %s", e)
