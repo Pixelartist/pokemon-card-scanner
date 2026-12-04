@@ -976,10 +976,11 @@ def add_to_collection_batch(
 
 
 @app.get("/api/collection")
-def get_collection(limit: int = 100, offset: int = 0,
+def get_collection(limit: int = 100, offset: int = 0, q: str = "", sort: str = "newest",
                          current_user: UserResponse = Depends(get_current_user)):
-    """Get all collection items."""
-    items = collection_service.get_all_items(limit=limit, offset=offset, user_id=current_user.id)
+    """Get all collection items, optionally narrowed by a search string."""
+    items = collection_service.get_all_items(limit=limit, offset=offset, user_id=current_user.id,
+                                             search=q, sort=sort)
     return {"items": items}
 
 

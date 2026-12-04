@@ -4,12 +4,24 @@ from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 import sqlite3
 import json
+import unicodedata
 import requests
 
 from api.models.database import get_db_connection
 from api.models.schemas import CollectionItemCreate, BinderCreate, BinderUpdate
 
 logger = logging.getLogger(__name__)
+
+
+def _fold(text):
+    """Case- and umlaut-blind form of `text`, shared by search and name sorting.
+
+    casefold() folds sharp s to "ss", and stripping the marks NFKD splits off
+    puts ä/ö/ü next to a/o/u instead of after z: "Äpfel" sorts under A and
+    "uber" finds "Über".
+    """
+    folded = unicodedata.normalize("NFKD", str(text or "").casefold())
+    return "".join(ch for ch in folded if not unicodedata.combining(ch))
 
 
 def _value_from_prices(prices, quantity):
@@ -211,7 +223,7 @@ class CollectionService:
         finally:
             conn.close()
 
-    def get_all_items(self, limit=100, offset=0, user_id=None):
+    def get_all_items(self, limit=100, offset=0, user_id=None, search=None, sort="newest"):
         """Get all collection items with card details (includes value tiers for glow effects).
 
         Glow tiers are computed across the FULL portfolio, not just the current page.
@@ -274,6 +286,29 @@ class CollectionService:
         for i, item in enumerate(sorted_items[:3]):
             row_id = item['row']['id']
             tier_map[row_id] = ['gold', 'silver', 'bronze'][i]
+
+        # Search narrows what is shown, not how the portfolio ranks: the glow
+        # tiers above stay computed over every item. Matched fields are what the
+        # gallery prints for a card: its name, its set (the stored code or the
+        # joined display name) and its number.
+        if search:
+            needle = _fold(search.strip())
+            if needle:
+                fields = ('card_name', 'set_name', 'set_display_name', 'number')
+                all_results = [
+                    r for r in all_results
+                    if any(needle in _fold(r['row'][field]) for field in fields)
+                ]
+
+        # Order before the page is cut, so "By Name" pages alphabetically instead of
+        # alphabetically within each page. newest (and any unrecognised value) is
+        # the query's own ORDER BY, so it needs no pass. added_at is an ISO-like
+        # string, so comparing it as text is chronological, and the sort is stable:
+        # equal timestamps keep the newest-first order they arrived in.
+        if sort == "oldest":
+            all_results.sort(key=lambda r: str(r['row']['added_at'] or ''))
+        elif sort == "name":
+            all_results.sort(key=lambda r: _fold(r['row']['card_name']))
 
         # Now build the paginated result with glow tiers assigned
         page = all_results if limit is None else all_results[offset:offset + limit]

@@ -4085,7 +4085,11 @@ async function loadGalleryPage() {
         const limit = 20;
         const offset = (galleryPage - 1) * limit;
         
-        const response = await fetch(`/api/collection?limit=${limit}&offset=${offset}&sort=${gallerySortOrder}`, {
+        // Filtering and ordering are the server's job: it holds the whole
+        // collection, while the grid only has the pages loaded so far.
+        const params = new URLSearchParams({ limit, offset, sort: gallerySortOrder });
+        if (gallerySearchQuery) params.set('q', gallerySearchQuery);
+        const response = await fetch(`/api/collection?${params}`, {
             headers: { 'Authorization': `Bearer ${token}` }
         });
         
@@ -4102,7 +4106,9 @@ async function loadGalleryPage() {
         }
         
         if (cards.length === 0 && galleryPage === 1) {
-            grid.innerHTML = '<div class="gallery-end"><p>Your collection is empty. Start scanning cards!</p></div>';
+            grid.innerHTML = gallerySearchQuery
+                ? '<div class="gallery-end"><p>No cards match your search.</p></div>'
+                : '<div class="gallery-end"><p>Your collection is empty. Start scanning cards!</p></div>';
             galleryHasMore = false;
         } else if (cards.length < limit) {
             galleryHasMore = false;
@@ -4268,9 +4274,11 @@ function initGallery() {
     window.removeEventListener('scroll', handleGalleryScroll);
     window.addEventListener('scroll', handleGalleryScroll);
     
-    // Setup search
+    // Setup search (bound once — initGallery runs on every visit to the tab, and
+    // a listener per visit would multiply the debounced reloads)
     const searchInput = document.getElementById('gallery-search');
-    if (searchInput) {
+    if (searchInput && !searchInput.dataset.bound) {
+        searchInput.dataset.bound = '1';
         let debounceTimer;
         searchInput.addEventListener('input', (e) => {
             clearTimeout(debounceTimer);
@@ -4281,9 +4289,10 @@ function initGallery() {
         });
     }
     
-    // Setup sort
+    // Setup sort (bound once, for the same reason)
     const sortSelect = document.getElementById('gallery-sort');
-    if (sortSelect) {
+    if (sortSelect && !sortSelect.dataset.bound) {
+        sortSelect.dataset.bound = '1';
         sortSelect.addEventListener('change', (e) => {
             gallerySortOrder = e.target.value;
             resetGallery();
