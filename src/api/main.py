@@ -2839,6 +2839,11 @@ async def quickdraw_match(image: UploadFile = File(...), top_k: int = Query(5),
     `prefer` is the card the client's hash already put first. It breaks a tie
     this fingerprint prints as a tie, and nothing else.
     """
+    # What this process spends on the request, as opposed to what the upload and
+    # the network spend: FastAPI has the multipart body in hand before this
+    # handler runs, so the client's upload/TTFB bucket is network + this. The
+    # client needs the difference to tell a slow line from slow compute.
+    started = time.perf_counter()
     from services.quickdraw_matcher import get_quickdraw_matcher
 
     _enforce(_scan_limiter, "scan", "Too many scans in a row. Try again in a moment.")
@@ -2871,6 +2876,10 @@ async def quickdraw_match(image: UploadFile = File(...), top_k: int = Query(5),
         logger.info("quickdraw match: decision=%s bytes=%d top=%s distance=%s",
                     result.get("decision"), len(image_bytes), top.get("id"),
                     distance)
+    # Given back to the client: matcher, index load and the refused-crop save
+    # together, i.e. everything the browser waited on after its upload landed.
+    # `latency_ms` in the result is the narrower matcher-only number.
+    payload["server_ms"] = round((time.perf_counter() - started) * 1000, 1)
     return JSONResponse(payload)
 
 

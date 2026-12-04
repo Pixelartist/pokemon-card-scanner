@@ -126,6 +126,73 @@ class ScanMetrics(unittest.TestCase):
         self.assertIsNone(stats["p50"])
         self.assertEqual(stats["n"], 0)
 
+    def test_a_gate_with_no_split_is_not_a_zero_ms_stage(self):
+        # A gate request that never answered records no net/server split. It
+        # still paid the gate, so it belongs in the gate total and nowhere in
+        # the two stages it could not measure — zeros there read as a 0 ms gate.
+        scan_metrics.record(self.db, {
+            "device": "iPad · iOS", "device_class": "tablet",
+            "browser": "Safari 17", "outcome": "no_card", "total_ms": 5200,
+            "top_sim": 80.0, "gate_used": 1,
+            "gate_ms": 4800, "gate_encode_ms": 40, "gate_upload_ms": 4700,
+            "gate_parse_ms": 0, "gate_net_ms": None, "gate_server_ms": None,
+        })
+
+        group = scan_metrics.summary(self.db)["gate_devices"][0]
+        self.assertEqual(group["rows"], 1)
+        self.assertEqual(group["stages"]["gate_ms"]["p50"], 4800.0)
+        self.assertEqual(group["stages"]["gate_upload_ms"]["p50"], 4700.0)
+        for stage in ("gate_net_ms", "gate_server_ms"):
+            self.assertEqual(group["stages"][stage]["n"], 0, stage)
+            self.assertIsNone(group["stages"][stage]["p50"], stage)
+
+    def test_the_gate_medians_only_count_captures_that_paid_the_gate(self):
+        # A capture that skipped the gate records zeros, and one that never
+        # reached it records nothing at all. Counting either as a gate
+        # measurement drags the median toward zero — on the device where half
+        # the captures went local, that reads "no gate" while the gate is 7 s.
+        paid = {"device": "iPad · iOS", "device_class": "tablet",
+                "browser": "Safari 17", "outcome": "match", "total_ms": 9000,
+                "top_sim": 80.0, "gate_used": 1,
+                "gate_ms": 7000, "gate_encode_ms": 120,
+                "gate_upload_ms": 6900, "gate_net_ms": 6805,
+                "gate_server_ms": 95, "gate_parse_ms": 12}
+        skipped = {"device": "iPad · iOS", "device_class": "tablet",
+                   "browser": "Safari 17", "outcome": "match", "total_ms": 500,
+                   "top_sim": 95.0, "gate_used": 0,
+                   "gate_ms": 0, "gate_encode_ms": 0, "gate_upload_ms": 0,
+                   "gate_net_ms": 0, "gate_server_ms": 0, "gate_parse_ms": 0}
+        # Stopped before the gate: no hash answer, so no gate decision at all.
+        unknown = {"device": "iPad · iOS", "device_class": "tablet",
+                   "browser": "Safari 17", "outcome": "error", "total_ms": 400}
+        for payload in (paid, skipped, unknown):
+            scan_metrics.record(self.db, payload)
+
+        data = scan_metrics.summary(self.db, days=7)
+        self.assertEqual(data["captures"], 3)
+
+        # Only the gated capture is a gate measurement.
+        self.assertEqual(len(data["gate_devices"]), 1)
+        group = data["gate_devices"][0]
+        self.assertEqual(group["rows"], 1)
+        for stage in scan_metrics.GATE_STAGES:
+            self.assertEqual(group["stages"][stage]["n"], 1, stage)
+        self.assertEqual(group["stages"]["gate_ms"]["p50"], 7000.0)
+        self.assertEqual(group["stages"]["gate_ms"]["max"], 7000.0)
+        self.assertEqual(group["stages"]["gate_net_ms"]["p50"], 6805.0)
+
+        # The general per-device grouping takes gate_ms from every capture that
+        # recorded one, so the skipped zero halves the median to 3500 ms here;
+        # that is why the report no longer takes its gate line from it.
+        general = data["devices"][0]["stages"]["gate_ms"]
+        self.assertEqual(general["n"], 2)
+        self.assertEqual(general["p50"], 3500.0)
+
+        # The report branches on gate_used: 1 gets the split, 0 says skipped,
+        # and a missing value stays missing rather than reading as skipped.
+        self.assertEqual([row["gate_used"] for row in data["slowest"]],
+                         [1, 0, None])
+
     def test_startup_rows_are_kept_apart_from_captures(self):
         # A page load and a capture have no stages in common but total_ms, so
         # averaging them together would describe neither.

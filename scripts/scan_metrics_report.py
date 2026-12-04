@@ -34,9 +34,23 @@ CAPTURE_COLUMNS = (
     ("detect_ms", "detect"),
     ("crop_ms", "crop"),
     ("hash_ms", "hash"),
-    ("gate_ms", "gate"),
     ("cloud_ms", "cloud"),
     ("total_ms", "total"),
+)
+
+# gate_ms is the sum of up to two server gates per capture. It hid which side
+# paid: canvas encode, upload plus TTFB, the server's own time reported in the
+# answer, and reading the answer back are printed together, over the captures
+# that paid the gate, so a 5-7 s tablet gate names its slow part. `net` is the
+# browser's own per-request upload minus the server's reported time, recorded
+# rather than taken from the medians: the two stages are different populations,
+# so their medians need not subtract.
+GATE_COLUMNS = (
+    ("gate_encode_ms", "encode"),
+    ("gate_upload_ms", "upload"),
+    ("gate_net_ms", "net"),
+    ("gate_server_ms", "server"),
+    ("gate_parse_ms", "reply"),
 )
 
 # And in the order a page load spends it.
@@ -59,6 +73,25 @@ def mb(value):
     return "-" if not value else f"{value / (1024 * 1024):.1f}M"
 
 
+def device_key(device):
+    """How a device is identified across both capture groupings."""
+    return (device["device_class"], device["device"], device["browser"])
+
+
+def gate_parts(gated):
+    """The gate's numbers over the captures that actually paid it.
+
+    A capture that skipped the gate recorded zeros, so a median over every
+    capture called the tablet's gate 0 ms while the gated ones took 6.7 s.
+    """
+    stats = gated["stages"]
+    parts = [f"gate {ms(stats['gate_ms']['p50'])} [{ms(stats['gate_ms']['p90'])}]"]
+    for stage, name in GATE_COLUMNS:
+        if stats[stage]["p50"] is not None:
+            parts.append(f"{name} {ms(stats[stage]['p50'])} [{ms(stats[stage]['p90'])}]")
+    return parts
+
+
 def hardware(device):
     """Cores and memory, when the browser reported them."""
     parts = []
@@ -69,7 +102,7 @@ def hardware(device):
     return " · ".join(parts)
 
 
-def report(devices, columns, with_bytes=False):
+def report(devices, columns, with_bytes=False, gate_devices=None):
     """One block per device: who it is, then median [p90] per stage.
 
     A block per device rather than one wide table, because the question is
@@ -92,6 +125,9 @@ def report(devices, columns, with_bytes=False):
             if stats["p50"] is not None:
                 parts.append(f"{name} {ms(stats['p50'])} [{ms(stats['p90'])}]")
         print("  " + "  ".join(parts))
+        gated = (gate_devices or {}).get(device_key(device))
+        if gated and gated["stages"]["gate_ms"]["p50"] is not None:
+            print(f"  paid the gate ({gated['rows']}): " + "  ".join(gate_parts(gated)))
         outcomes = ", ".join(f"{key} {count}" for key, count in device["outcomes"].items())
         print(f"  outcomes: {outcomes}")
 
@@ -124,7 +160,8 @@ def main():
 
     if data["captures"]:
         print("Capturing - median ms per stage, p90 in brackets")
-        report(data["devices"], CAPTURE_COLUMNS)
+        report(data["devices"], CAPTURE_COLUMNS,
+               gate_devices={device_key(d): d for d in data["gate_devices"]})
 
         gate = data["gate"]
         if gate["rows"]:
@@ -147,6 +184,20 @@ def main():
                       f"{row['outcome']}  "
                       f"(detect {ms(row['detect_ms'])}, crop {ms(row['crop_ms'])}, "
                       f"hash {ms(row['hash_ms'])}, cloud {ms(row['cloud_ms'])})")
+                # One capture's own gate, since a capture can pay twice and the
+                # per-device median hides the multi-second ones entirely.
+                if row["gate_used"]:
+                    print(f"      gate {ms(row['gate_ms'])}: "
+                          f"encode {ms(row['gate_encode_ms'])}, "
+                          f"net {ms(row['gate_net_ms'])}, "
+                          f"server {ms(row['gate_server_ms'])}, "
+                          f"reply {ms(row['gate_parse_ms'])}")
+                elif row["gate_used"] == 0:
+                    print("      gate skipped (hash accepted locally)")
+                else:
+                    # No decision in the row at all: the capture never got as
+                    # far as the gate, so calling it skipped would invent one.
+                    print("      gate not recorded (this capture reported no decision)")
     else:
         print("No captures in the window.\n")
 

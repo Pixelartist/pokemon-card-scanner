@@ -44,6 +44,11 @@ CREATE TABLE IF NOT EXISTS scan_metrics (
     crop_ms REAL,
     hash_ms REAL,
     gate_ms REAL,
+    gate_encode_ms REAL,
+    gate_upload_ms REAL,
+    gate_parse_ms REAL,
+    gate_server_ms REAL,
+    gate_net_ms REAL,
     gate_used INTEGER,
     top_sim REAL,
     lead REAL,
@@ -67,10 +72,18 @@ RENAMED = (("json_fetch_ms", "index_fetch_ms"),)
 # Every stage is a duration in milliseconds. A capture sums its stages over the
 # frames of its burst; a startup measures each phase once.
 CAPTURE_STAGES = ("grab_ms", "detect_ms", "crop_ms", "hash_ms", "gate_ms",
+                  "gate_encode_ms", "gate_upload_ms", "gate_parse_ms",
+                  "gate_server_ms", "gate_net_ms",
                   "cloud_ms", "total_ms")
 STARTUP_STAGES = ("boot_ms", "modules_ms", "index_fetch_ms", "json_parse_ms",
                   "index_ms", "model_ms", "total_ms")
 STAGES = tuple(dict.fromkeys(CAPTURE_STAGES + STARTUP_STAGES))  # total_ms is in both
+
+# The gate stages only mean something for a capture that paid the gate. One that
+# skipped it recorded zeros, and a median across both read as "no gate" on a
+# device where half the captures went local — which is exactly the device whose
+# gate split matters. They are summarised over gate_used rows alone.
+GATE_STAGES = tuple(stage for stage in CAPTURE_STAGES if stage.startswith("gate_"))
 
 KINDS = ("capture", "startup")
 
@@ -312,6 +325,7 @@ def _slowest(rows: List[sqlite3.Row], stages, limit: int = 5) -> List[Dict[str, 
             "device_class": row["device_class"], "device": row["device"],
             "browser": row["browser"], "outcome": row["outcome"],
             "video": row["video"], "frames": row["frames"],
+            "gate_used": row["gate_used"],
             **{stage: row[stage] for stage in stages},
         }
         for row in sorted(rows, key=lambda r: -(r["total_ms"] or 0))[:limit]
@@ -346,6 +360,8 @@ def summary(db_path, days: int = 7, limit: int = 20000) -> Dict[str, Any]:
         },
         "startups": len(startups),
         "devices": _group(captures, CAPTURE_STAGES),
+        "gate_devices": _group([row for row in captures if row["gate_used"]],
+                               GATE_STAGES),
         "startup_devices": _group(startups, STARTUP_STAGES),
         "slowest": _slowest(captures, CAPTURE_STAGES),
         "slowest_startups": _slowest(startups, STARTUP_STAGES),

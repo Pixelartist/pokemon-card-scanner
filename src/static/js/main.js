@@ -766,12 +766,37 @@ window.__cardScanner = {
     return verdict;
   },
 
+  // Fold one gate's parts into the burst totals. A capture can pay the gate twice
+  // (a consensus attempt that was refused, then a single-hit retry), so these are
+  // summed exactly like gate_ms and stay comparable with it.
+  _addGateParts(metrics, verdict) {
+    // A local accept never calls the gate: its verdict carries no parts, and
+    // its row correctly has nothing to say about the gate's stages.
+    if (!verdict || !verdict.parts) return;
+    const parts = verdict.parts;
+    for (const key of GATE_PARTS) metrics[key] += parts[key] || 0;
+    // A gate that never answered has no split, and one such gate leaves the
+    // whole burst's net/server unknown rather than partial: a fraction would
+    // read as the total, and 0 read as a zero-ms gate and pulled the medians.
+    for (const key of GATE_SPLIT_PARTS) {
+      metrics[key] = metrics[key] == null || parts[key] == null
+        ? null : metrics[key] + parts[key];
+    }
+  },
+
   async _serverGate(canvas, prefer) {
     // Never upload a blank crop: the server can only answer with a far distance,
     // and that refusal says nothing about whether a card was there.
-    if (isBlankFrame(canvas)) return { ok: false, reason: 'blank-crop' };
+    // Where the gate's time actually goes. One number cannot say whether a
+    // multi-second gate was the tablet encoding a JPEG, the upload and server
+    // compute, or reading the answer back, so record each apart.
+    // Only an answered request has a split; these stay null until it does.
+    const parts = { ...gateZeros(), gate_server_ms: null, gate_net_ms: null };
+    if (isBlankFrame(canvas)) return { ok: false, reason: 'blank-crop', parts };
     try {
+      const tEncode = performance.now();
       const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.92));
+      parts.gate_encode_ms = performance.now() - tEncode;
       const body = new FormData();
       body.append('image', blob, 'crop.jpg');
       // `limit` tells the server which cutoff this gate applies, so it stores
@@ -781,16 +806,33 @@ window.__cardScanner = {
       // printing than the hash had picked (0.015165 vs 0.015276, both 0.015).
       const query = `top_k=1&limit=${MAX_SERVER_DISTANCE}` +
                     (prefer ? `&prefer=${encodeURIComponent(prefer)}` : '');
+      // fetch resolves on the response headers, so this covers the upload, the
+      // server's matcher and the TTFB of its answer all at once; the server's
+      // own share arrives in the body and is split out below.
+      const tUpload = performance.now();
       const response = await fetch(
         `/api/quickdraw/match?${query}`,
         { method: 'POST', body });
-      if (!response.ok) return { ok: true, reason: 'server-unavailable' };
+      parts.gate_upload_ms = performance.now() - tUpload;
+      if (!response.ok) return { ok: true, reason: 'server-unavailable', parts };
+      const tParse = performance.now();
       const data = await response.json();
+      parts.gate_parse_ms = performance.now() - tParse;
+      // What the server said it spent on this request, and what is left of the
+      // upload/TTFB bucket once that is out: the real network share. Measured
+      // per request because taking it from per-stage medians would subtract two
+      // different populations. A request that never answered keeps both null,
+      // so it counts as a gate that paid without a split, not as a 0 ms stage.
+      if (data.server_ms != null) {
+        parts.gate_server_ms = Number(data.server_ms) || 0;
+        parts.gate_net_ms = Math.max(0, parts.gate_upload_ms - parts.gate_server_ms);
+      }
       const top = (data.candidates && data.candidates[0]) || null;
-      if (!top) return { ok: false, reason: 'no-candidate', crop: data.refused_crop || null };
+      if (!top) return { ok: false, reason: 'no-candidate', parts,
+                         crop: data.refused_crop || null };
       const distance = Number(top.distance);
       const ok = distance <= MAX_SERVER_DISTANCE;
-      const verdict = { ok, distance, id: top.id, name: top.name,
+      const verdict = { ok, distance, id: top.id, name: top.name, parts,
                         crop: data.refused_crop || null };
       if (!ok) {
         // Show the exact crop that was judged: a distance alone cannot tell a
@@ -800,7 +842,7 @@ window.__cardScanner = {
       }
       return verdict;
     } catch (e) {
-      return { ok: true, reason: 'offline' };  // offline: do not block scanning
+      return { ok: true, reason: 'offline', parts };  // offline: do not block scanning
     }
   },
 
@@ -857,6 +899,7 @@ window.__cardScanner = {
     // reports one row for the whole capture, cloud leg included.
     const metrics = {
       grab_ms: 0, detect_ms: 0, crop_ms: 0, hash_ms: 0, gate_ms: 0,
+      ...gateZeros(),
       video: `${video.videoWidth}x${video.videoHeight}`,
     };
     const seq = nextCapture();
@@ -942,6 +985,7 @@ window.__cardScanner = {
           ? { ok: true }
           : await this.confirmWithServer(best.cropCanvas, best.topId);
         metrics.gate_ms += verdict.ms || 0;
+        this._addGateParts(metrics, verdict);
         if (verdict.ok) {
           this._lastReject = null;
           const accepted = this._gateCandidate(best, verdict);
@@ -1415,6 +1459,14 @@ const MARGIN = 1.5;
 // Server fingerprint distance that still counts as a card: real cards measured
 // 0.06-0.12, face crops 0.30-0.33, so 0.20 sits between them.
 const MAX_SERVER_DISTANCE = 0.20;
+// What the gate's own time is split into. `gate_ms` is the whole call; these
+// are summed over a burst that paid twice, exactly like it. Net and server ride
+// apart because only a request that answered has them: they are null, never 0,
+// when a gate never got an answer.
+const GATE_PARTS = ['gate_encode_ms', 'gate_upload_ms', 'gate_parse_ms'];
+const GATE_SPLIT_PARTS = ['gate_server_ms', 'gate_net_ms'];
+const gateZeros = () => Object.fromEntries(
+  [...GATE_PARTS, ...GATE_SPLIT_PARTS].map((key) => [key, 0]));
 
 // One line explaining why a detected card was refused, so the gate is visible
 // instead of a bare "no card in frame" after a 95%-confidence detection.
