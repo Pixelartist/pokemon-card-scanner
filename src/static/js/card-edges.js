@@ -108,7 +108,7 @@ function closeMask(mask, w, h) {
   return out;
 }
 
-/** Connected components of the edge mask, with the per-row extremes of each. */
+/** The boundary points of each connected component of the edge mask. */
 function components(mask, w, h) {
   const visited = new Uint8Array(mask.length);
   const blobs = [];
@@ -158,8 +158,7 @@ function components(mask, w, h) {
       if (rowsMax[y] < 0) continue;
       points.push({ x: rowsMin[y], y }, { x: rowsMax[y], y });
     }
-    if (points.length < 8) continue;
-    blobs.push({ points, count, minx, maxx, miny, maxy });
+    if (points.length >= 8) blobs.push(points);
   }
   return blobs;
 }
@@ -251,26 +250,25 @@ function clampQuad(q, w, h) {
   }));
 }
 
-/** Reject anything that is not a card-shaped rectangle inside the frame. */
-function quadShape(q, w, h, minShort, maxArea, note) {
-  const fail = why => { if (note) note(why); return null; };
-  if (!q || q.length !== 4) return fail('arity');
-  if (q.some(p => !isFinite(p.x) || !isFinite(p.y))) return fail('finite');
-  if (q.some(p => p.x < -0.5 || p.y < -0.5 || p.x > w - 0.5 || p.y > h - 0.5)) return fail('outside');
+/** True when the quad is a card-shaped rectangle inside the frame. */
+function quadShape(q, w, h, minShort, maxArea) {
+  if (!q || q.length !== 4) return false;
+  if (q.some(p => !isFinite(p.x) || !isFinite(p.y))) return false;
+  if (q.some(p => p.x < -0.5 || p.y < -0.5 || p.x > w - 0.5 || p.y > h - 0.5)) return false;
   const len = q.map((p, i) => Math.hypot(q[(i + 1) % 4].x - p.x, q[(i + 1) % 4].y - p.y));
   const sideA = (len[0] + len[2]) / 2;
   const sideB = (len[1] + len[3]) / 2;
   const short = Math.min(sideA, sideB);
   const long = Math.max(sideA, sideB);
-  if (short < minShort) return fail('short');
-  if (long < short * 1.15) return fail('oblong');
+  if (short < minShort) return false;
+  if (long < short * 1.15) return false;
   const ratio = short / long;
-  if (ratio < CARD_RATIO_MIN || ratio > CARD_RATIO_MAX) return fail('ratio');
+  if (ratio < CARD_RATIO_MIN || ratio > CARD_RATIO_MAX) return false;
   const opposite = Math.max(
     Math.max(len[0], len[2]) / Math.max(1, Math.min(len[0], len[2])),
     Math.max(len[1], len[3]) / Math.max(1, Math.min(len[1], len[3])),
   );
-  if (opposite > MAX_OPPOSITE_RATIO) return fail('opposite');
+  if (opposite > MAX_OPPOSITE_RATIO) return false;
   let area = 0;
   for (let i = 0; i < 4; i++) {
     const p1 = q[i];
@@ -278,20 +276,20 @@ function quadShape(q, w, h, minShort, maxArea, note) {
     area += p1.x * p2.y - p2.x * p1.y;
   }
   area = Math.abs(area) / 2;
-  if (area < w * h * MIN_AREA_FRACTION) return fail('small');
-  if (area > w * h * (maxArea || MAX_AREA_FRACTION)) return fail('large');
+  if (area < w * h * MIN_AREA_FRACTION) return false;
+  if (area > w * h * (maxArea || MAX_AREA_FRACTION)) return false;
   // Every corner convex, and none flattened into a line: a card has four real
   // corners, a table edge or a shoulder does not.
   for (let i = 0; i < 4; i++) {
     const prev = q[(i + 3) % 4];
     const cur = q[i];
     const next = q[(i + 1) % 4];
-    if (cross(prev, cur, next) <= 0) return fail('notconvex');
+    if (cross(prev, cur, next) <= 0) return false;
     const cosine = ((prev.x - cur.x) * (next.x - cur.x) + (prev.y - cur.y) * (next.y - cur.y))
                  / (Math.hypot(prev.x - cur.x, prev.y - cur.y) * Math.hypot(next.x - cur.x, next.y - cur.y));
-    if (Math.abs(cosine) > 0.72) return fail('flat');
+    if (Math.abs(cosine) > 0.72) return false;
   }
-  return { area, short, long, ratio, length: len };
+  return true;
 }
 
 /** Solve nx*x + ny*y = c for two lines. */
@@ -392,11 +390,7 @@ function refineBorder(quad, grad, w, h, search = 3) {
     if (!point) return null;
     corners.push(point);
   }
-  return {
-    quad: corners,
-    coverage: coverages.reduce((sum, c) => sum + c, 0) / 4,
-    weakest: Math.min(...coverages),
-  };
+  return { quad: corners, coverage: coverages.reduce((sum, c) => sum + c, 0) / 4 };
 }
 
 /** Printed cards are busy inside; a blank wall or a sleeve is not. */
@@ -509,8 +503,8 @@ function lineAngleGap(a, b) {
 /** Cheap overlap test for two quads, by bounding box. */
 function quadOverlap(a, b) {
   const box = q => {
-    const xs = q.map(p => p.x || p[0]);
-    const ys = q.map(p => p.y || p[1]);
+    const xs = q.map(p => p.x);
+    const ys = q.map(p => p.y);
     return { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
   };
   const A = box(a);
@@ -580,44 +574,24 @@ export function detectCardQuads(source, options = {}) {
     const closed = closeMask(mask, w, h);
     const minShort = options.minShort || MIN_SHORT;
     const minCoverage = options.minCoverage != null ? options.minCoverage : 0.42;
-    const minWeakest = options.minWeakest != null ? options.minWeakest : 0.25;
     const minContrast = options.minContrast != null ? options.minContrast : 6;
     const maxArea = options.maxArea != null ? options.maxArea : MAX_AREA_FRACTION;
-    // Diagnostics for tuning against real frames: pass an object and it is
-    // filled with the threshold in use and the stage each blob stopped at.
-    const stats = options.stats;
-    const note = key => { if (stats) stats[key] = (stats[key] || 0) + 1; };
-    if (stats) {
-      stats.threshold = Math.round(grad.threshold * 10) / 10;
-      stats.size = `${w}x${h}`;
-    }
     // Two ways to propose the same rectangle, kept because they fail in
     // different scenes: components find an enclosed contour, lines survive
     // being merged with whatever the card's edges touch.
     const candidates = [];
-    const blobs = components(closed, w, h);
-    if (stats) stats.blobs = blobs.length;
-    for (const blob of blobs) {
-      if (stats) {
-        if (!stats.areas) stats.areas = [];
-        if (stats.areas.length < 12) {
-          stats.areas.push([blob.maxx - blob.minx, blob.maxy - blob.miny, blob.count]);
-        }
-      }
-      const hull = convexHull(blob.points);
-      if (hull.length < 4) { note('hull'); continue; }
+    for (const points of components(closed, w, h)) {
+      const hull = convexHull(points);
+      if (hull.length < 4) continue;
       const rect = minimumRectangle(hull);
-      if (!rect) { note('rect'); continue; }
+      if (!rect) continue;
       const ordered = clampQuad(orderQuad(rect), w, h);
-      if (!quadShape(ordered, w, h, minShort, maxArea, why => note(`shape:${why}`))) continue;
+      if (!quadShape(ordered, w, h, minShort, maxArea)) continue;
       candidates.push({ quad: ordered, votes: 0, source: 'component' });
     }
-    const lines = houghLines(grad, w, h);
-    if (stats) stats.lines = lines.length;
-    for (const cand of quadsFromLines(lines, w, h, minShort)) {
+    for (const cand of quadsFromLines(houghLines(grad, w, h), w, h, minShort)) {
       candidates.push({ quad: cand.quad, votes: cand.votes, source: 'lines' });
     }
-    if (stats) stats.candidates = candidates.length;
 
     const found = [];
     for (const cand of candidates) {
@@ -631,11 +605,10 @@ export function detectCardQuads(source, options = {}) {
         if (quadShape(snapped, w, h, minShort, maxArea)) quad = snapped;
       }
       const texture = insideTexture(quad, gray, grad, w, h);
-      if (texture.contrast < minContrast) { note('texture'); continue; }   // blank surface, nothing printed
+      if (texture.contrast < minContrast) continue;   // blank surface, nothing printed
       const coverage = border ? border.coverage : 0;
-      if (cand.source === 'component' && coverage < minCoverage) { note('border'); continue; }
+      if (cand.source === 'component' && coverage < minCoverage) continue;
       const score = coverage * 0.7 + Math.min(1, texture.edgeDensity / 0.25) * 0.3;
-      note('accepted');
       found.push({
         quad,
         points: quad.map(p => [p.x * scaleX, p.y * scaleY]),
@@ -657,7 +630,6 @@ export function detectCardQuads(source, options = {}) {
     found.sort((a, b) => b.confidence - a.confidence);
     return found.slice(0, 3);
   } catch (e) {
-    if (options.stats) options.stats.error = String(e);
     return [];   // a proposal source must never break the scanner
   }
 }
