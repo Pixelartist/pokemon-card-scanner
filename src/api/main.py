@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.encoders import jsonable_encoder
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 # Load environment variables
@@ -588,7 +589,11 @@ async def renew_access_token_middleware(request: Request, call_next):
 async def home(request: Request):
     """Serve the main page."""
     try:
-        stats = collection_service.get_stats()
+        # Off the event loop, and from cached prices only: a card without a
+        # cached price would otherwise hold the page (and every other
+        # request) for up to a minute while the price APIs time out.
+        stats = await run_in_threadpool(collection_service.get_stats,
+                                        refresh_prices=False)
         template = jinja_env.get_template("index.html")
         # Interface language: ?lang= -> ui_lang cookie -> Accept-Language -> en.
         # The catalog is inlined so the page renders translated without a

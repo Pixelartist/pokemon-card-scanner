@@ -456,8 +456,15 @@ class CollectionService:
         finally:
             conn.close()
 
-    def get_stats(self, user_id: Optional[int] = None) -> Dict[str, Any]:
-        """Get collection statistics."""
+    def get_stats(self, user_id: Optional[int] = None,
+                  refresh_prices: bool = True) -> Dict[str, Any]:
+        """Get collection statistics.
+
+        refresh_prices=False reads prices from the cache only. A page render
+        uses that: a live price fetch can wait a minute per card when the
+        price APIs fail, and the home page cannot wait for the whole
+        collection.
+        """
         conn = self._get_conn()
         try:
             cursor = conn.cursor()
@@ -531,7 +538,7 @@ class CollectionService:
                 if ptcg_id in price_cache:
                     prices = price_cache[ptcg_id]
                 else:
-                    prices = self._fetch_card_prices(ptcg_id)
+                    prices = self._fetch_card_prices(ptcg_id, refresh=refresh_prices)
                     price_cache[ptcg_id] = prices
                 
                 value_eur, value_usd = _value_from_prices(prices, quantity)
@@ -563,10 +570,18 @@ class CollectionService:
         finally:
             conn.close()
 
-    def _fetch_card_prices(self, ptcg_id: str) -> Optional[Dict[str, Any]]:
+    def _fetch_card_prices(self, ptcg_id: str,
+                           refresh: bool = True) -> Optional[Dict[str, Any]]:
         """Fetch prices via the persistent cache (24h fresh window,
-        stale-cache fallback when the API fails or rate-limits)."""
+        stale-cache fallback when the API fails or rate-limits).
+
+        refresh=False never touches the network: it returns the cached
+        prices, or None when the card has none.
+        """
         try:
+            if not refresh:
+                from services.price_cache import get_cached_prices
+                return get_cached_prices(ptcg_id)
             from services.price_cache import get_prices_cached
             return get_prices_cached(ptcg_id)
         except Exception as e:
